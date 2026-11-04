@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$EUID" != 0 ]]; then
+  exec sudo -E bash "$0" "$@"
+fi
+USER_NAME="${HERMES_LAUNCHABLE_USER:-ubuntu}"
+id "$USER_NAME" >/dev/null 2>&1 || USER_NAME="$(getent passwd 1000 | cut -d: -f1)"
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+test -n "$USER_HOME"
+APP=/opt/hermes-launchable
+STATE=/var/lib/hermes-launchable
+PYTHON=/usr/local/bin/hermes-brev-python
+mkdir -p "$APP" "$STATE" /var/log/hermes-launchable
+chown "$USER_NAME:$(id -gn "$USER_NAME")" "$STATE"
+exec > >(tee -a /var/log/hermes-launchable/setup.log) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+apt-mark hold libc6 >/dev/null 2>&1 || true
+trap 'apt-mark unhold libc6 >/dev/null 2>&1 || true' EXIT
+apt-get update
+apt-get install -y ca-certificates curl git nginx xz-utils libatomic1 libxi6 libxkbcommon0 python3
+
+run_user() {
+  sudo -u "$USER_NAME" -H env HOME="$USER_HOME" \
+    PATH="$USER_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+if ! run_user "$USER_HOME/.local/bin/hermes" --version; then
+  INSTALL_URL="${HERMES_INSTALL_URL:-https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh}"
+  curl -fsSL "$INSTALL_URL" | run_user bash -s -- --skip-setup --skip-browser
+fi
+
+# Resolve Hermes dependencies at every start.
+cat > "$PYTHON" <<'PY'
+#!/usr/bin/python3 -B
+import os
+import sys
+from pathlib import Path
+
+home = Path(os.environ.get("HERMES_LAUNCHABLE_HOME", str(Path.home()))) / ".hermes"
+repo = home / "hermes-agent"
+os.environ.setdefault("HERMES_HOME", str(home))
+sys.path.insert(0, str(repo))
+if (repo / "hermes_cli/_launchers.py").is_file():
+    from hermes_cli._launchers import runtime_command
+    code = """
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    command = runtime_command(repo, sys.argv[1:], code=code, home=home)
+else:
+    command = [str(repo / "venv/bin/python3"), *sys.argv[1:]]
+if not os.access(command[0], os.X_OK):
+    raise SystemExit("Hermes Python runtime is missing: " + command[0])
+os.execv(command[0], command)
+PY
+chmod 755 "$PYTHON"
+
+# Shared CLI and browser provider setup.
+cat > "$APP/setup.py" <<'PY'
+import argparse, getpass, json, os, re, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+from hermes_cli.config import load_env, save_env_value
+try:
+  import hermes_yaml as yaml
+except ModuleNotFoundError as exc:
+  if exc.name != "hermes_yaml":
+    raise
+  import yaml
+
+CONFIG = Path(os.getenv("HERMES_LAUNCHABLE_HOME", str(Path.home()))) / ".hermes/config.yaml"
+# Provider ID, label, keys, models, URL, help and aliases.
+ROWS = [
+  ("nvidia", "NVIDIA NIM", "NVIDIA_API_KEY",
+   "nvidia/nemotron-3-super-120b-a12b openai/gpt-oss-120b",
+   "https://integrate.api.nvidia.com/v1", "https://build.nvidia.com/settings/api-keys",
+   "nim"),
+  ("openai-api", "OpenAI", "OPENAI_API_KEY", "gpt-5.4 gpt-5.4-mini gpt-4.1",
+   "https://api.openai.com/v1", "https://platform.openai.com/api-keys", "openai"),
+  ("anthropic", "Anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-6 claude-haiku-4-5-20251001",
+   "https://api.anthropic.com", "https://console.anthropic.com/settings/keys", "claude"),
+  ("gemini", "Google Gemini", "GEMINI_API_KEY GOOGLE_API_KEY", "gemini-3-flash-preview gemini-3-pro-preview",
+   "https://generativelanguage.googleapis.com/v1beta", "https://aistudio.google.com/app/apikey",
+   "google"),
+  ("custom-endpoint", "Custom Endpoint", "HERMES_CUSTOM_ENDPOINT_API_KEY", "", "", "", "custom"),
+]
+FIELDS = "id label keys models url help aliases".split()
+PROVIDERS = [dict(zip(FIELDS, row)) for row in ROWS]
+for item in PROVIDERS:
+  for field in ("keys", "models", "aliases"):
+    item[field] = item[field].split()
+ALIASES = {alias: item for item in PROVIDERS for alias in [item["id"], *item["aliases"]]}
+
+def provider(value):
+  item = ALIASES.get(str(value or "nvidia").lower())
+  if not item:
+    raise ValueError("Unsupported provider.")
+  return item
+
+def read_config():
+  data = yaml.safe_load(CONFIG.read_text()) if CONFIG.exists() else {}
+  if data is not None and not isinstance(data, dict):
+    raise ValueError("Invalid config.yaml.")
+  data = data or {}
+  if not isinstance(data.get("model"), dict):
+    data["model"] = {}
+  return data
+
+def details(item, model):
+  return dict(provider=item["id"], providerLabel=item["label"], model=model)
+
+def status():
+  model = read_config()["model"]
+  item = ALIASES.get(str(model.get("provider")).lower(), PROVIDERS[0])
+  saved = load_env()
+  keys = [saved.get(name, "") for name in item["keys"]]
+  usable = any(key.lower() not in ("", "none", "null", "changeme", "your_key_here")
+         and not key.lower().startswith("your_") for key in keys)
+  if item["id"] == "nvidia":
+    usable = any(key.startswith("nvapi-") for key in keys)
+  return dict(details(item, model.get("default", "")), configured=usable)
+
+def configure(payload, skip_key=False):
+  item = provider(payload.get("provider"))
+  model = str(payload.get("model") or next(iter(item["models"]), "")).strip()
+  url = str(payload.get("baseUrl") or item["url"]).strip().rstrip("/")
+  key = str(payload.get("apiKey") or "").strip()
+  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{1,180}", model):
+    raise ValueError("Invalid model ID.")
+  if item["id"] == "custom-endpoint":
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
+      raise ValueError("Invalid HTTP(S) endpoint URL.")
+  if not skip_key:
+    if len(key) < 8 or any(c.isspace() for c in key):
+      raise ValueError("API keys cannot contain whitespace.")
+    if item["id"] == "nvidia" and not key.startswith("nvapi-"):
+      raise ValueError("NVIDIA Build keys start with nvapi-.")
+  config = read_config()
+  config["model"] = dict(config["model"], provider=item["id"], default=model, base_url=url)
+  if item["id"] == "custom-endpoint":
+    if not isinstance(config.get("providers"), dict):
+      config["providers"] = {}
+    config.setdefault("providers", {})["custom-endpoint"] = {
+      "base_url": url, "key_env": item["keys"][0], "api_mode": "chat_completions"}
+  CONFIG.parent.mkdir(parents=True, exist_ok=True)
+  temporary = CONFIG.with_suffix(".yaml.tmp")
+  temporary.write_text(yaml.safe_dump(config, sort_keys=False))
+  temporary.replace(CONFIG)
+  if not skip_key:
+    for name in item["keys"]:
+      save_env_value(name, key)
+    subprocess.run(["sudo", "-n", "systemctl", "try-restart", "hermes-dashboard.service"], check=False)
+  return details(item, model)
+
+def cli():
+  parser = argparse.ArgumentParser(description="Hermes setup")
+  arg = parser.add_argument
+  arg("provider", nargs="?", default="nvidia")
+  arg("--provider", dest="override")
+  arg("--model", default="")
+  arg("--base-url", "--endpoint-url", default="")
+  arg("--no-key", "--skip-key", action="store_true")
+  args = parser.parse_args(sys.argv[2:])
+  item = provider(args.override or args.provider)
+  key = next((os.getenv(name) for name in item["keys"] if os.getenv(name)), "")
+  if not key and not args.no_key and sys.stdin.isatty():
+    key = getpass.getpass("Paste API key: ")
+  result = configure(dict(provider=item["id"], model=args.model, baseUrl=args.base_url, apiKey=key), args.no_key)
+  print("Configured:", result["providerLabel"], result["model"])
+
+class Handler(BaseHTTPRequestHandler):
+  def reply(self, code, data=None, html=False):
+    body = (data if html else json.dumps(data or {})).encode()
+    self.send_response(code)
+    self.send_header("Content-Type", "text/html" if html else "application/json")
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    self.end_headers()
+    if code != 204:
+      self.wfile.write(body)
+
+  def do_GET(self):
+    path = urlparse(self.path).path
+    if path in ("/onboard", "/onboard/"):
+      page = Path(__file__).with_name("onboard.html").read_text()
+      self.reply(200, page.replace("__PROVIDERS__", json.dumps(PROVIDERS)), True)
+    elif path == "/onboard-auth":
+      self.reply(204 if status()["configured"] else 401)
+    elif path in ("/onboard-status", "/onboard-health"):
+      self.reply(200, dict(status(), ok=True))
+    else:
+      self.reply(404)
+
+  def do_POST(self):
+    if urlparse(self.path).path != "/onboard-api/configure":
+      return self.reply(404)
+    try:
+      size = int(self.headers.get("Content-Length", "0"))
+      if not 0 < size <= 65536:
+        raise ValueError("Invalid request size.")
+      payload = json.loads(self.rfile.read(size))
+      if not isinstance(payload, dict):
+        raise ValueError("Send a JSON object.")
+      if provider(payload.get("provider"))["id"] != "custom-endpoint":
+        payload.pop("baseUrl", None)
+      self.reply(200, dict(configure(payload), ok=True, dashboardUrl="/chat"))
+    except ValueError:
+      self.reply(400, {"error": "Check provider, model, URL and API key."})
+    except Exception:
+      self.reply(500, {"error": "Provider setup failed; check service logs."})
+
+if __name__ == "__main__":
+  if sys.argv[1:2] == ["configure"]:
+    cli()
+  else:
+    ThreadingHTTPServer(("127.0.0.1", 9121), Handler).serve_forever()
+PY
+
+cat > /usr/local/bin/hermes-brev-quickstart <<'SH'
+#!/usr/bin/env bash
+exec /usr/local/bin/hermes-brev-python /opt/hermes-launchable/setup.py configure "$@"
+SH
+cat > /usr/local/bin/hermes-brev-messaging <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-walkthrough}" in
+  -h|--help|help)
+    echo "Usage: hermes-brev-messaging [setup|install|start|status]"
+    ;;
+  setup|status) hermes gateway "$1" ;;
+  start) hermes gateway start; hermes gateway status ;;
+  install) hermes gateway install; hermes gateway start; hermes gateway status ;;
+  walkthrough)
+    echo "Configure messaging platforms, tokens, and allowlists."
+    hermes gateway setup
+    read -r -p "Install and start the gateway service now? [Y/n] " answer
+    case "${answer:-Y}" in
+      y|Y|yes|YES) hermes gateway install; hermes gateway start; hermes gateway status ;;
+    esac
+    ;;
+  *) echo "Unknown command: $1" >&2; exit 2 ;;
+esac
+SH
+chmod 755 /usr/local/bin/hermes-brev-{quickstart,messaging}
+
+cat > "$APP/onboard.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hermes</title>
+<style>
+:root { color-scheme: dark; }
+body { background: #071411; color: #f5f0cf; font: 15px monospace; }
+main { max-width: 640px; margin: 24px auto; padding: 24px; background: #10241f; }
+h1, label { color: #f4d44d; }
+label { display: block; margin-top: 16px; }
+input, select, button { box-sizing: border-box; width: 100%; padding: 10px; font: inherit; }
+a { color: #79d6b3; }
+</style>
+<main>
+<h1>HERMES</h1>
+<form id="setup">
+<label for="provider">Provider</label><select id="provider"></select>
+<div id="endpoint" hidden>
+<label for="baseUrl">Endpoint URL</label><input id="baseUrl" placeholder="https://host/v1">
+</div>
+<label for="model">Model</label><select id="model"></select>
+<input id="custom" aria-label="Custom model" hidden>
+<label for="apiKey">API key</label><input id="apiKey" type="password" autocomplete="off" required>
+<a id="help" target="_blank" rel="noreferrer">Get API key</a>
+<button id="save">Save provider</button>
+</form>
+<p id="message" role="status">Setup required</p>
+<a id="dashboard" href="/chat" hidden>Open Hermes dashboard</a>
+</main>
+<script>
+const providers = __PROVIDERS__;
+const $ = id => document.getElementById(id);
+for (const p of providers) {
+  $("provider").add(new Option(p.label, p.id));
+}
+function render() {
+  const p = providers[$("provider").selectedIndex];
+  $("model").replaceChildren(...p.models.map(m => new Option(m, m)), new Option("Custom model", ""));
+  $("custom").hidden = !!$("model").value;
+  $("endpoint").hidden = !!p.url;
+  $("help").href = p.help;
+  $("help").hidden = !p.help;
+  $("apiKey").placeholder = p.id === "nvidia" ? "nvapi-..." : "Paste API key";
+}
+function ready(state) {
+  $("message").textContent = `Ready: ${state.providerLabel} / ${state.model}`;
+  $("dashboard").hidden = false;
+}
+$("provider").onchange = render;
+$("model").onchange = () => { $("custom").hidden = !!$("model").value; };
+$("setup").onsubmit = async event => {
+  event.preventDefault();
+  $("save").disabled = true;
+  $("dashboard").hidden = true;
+  $("message").textContent = "Configuring Hermes...";
+  try {
+    const payload = Object.fromEntries(["provider", "model", "baseUrl", "apiKey"].map(id => [id, $(id).value]));
+    payload.model ||= $("custom").value;
+    const reply = await fetch("/onboard-api/configure", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+    });
+    const state = await reply.json();
+    if (!reply.ok) throw Error(state.error || "Setup failed");
+    $("apiKey").value = "";
+    ready(state);
+  } catch (error) {
+    $("message").textContent = error.message;
+  } finally {
+    $("save").disabled = false;
+  }
+};
+render();
+fetch("/onboard-status").then(r => r.json()).then(state => {
+  if (!state.configured) return;
+  $("provider").value = state.provider;
+  render();
+  ready(state);
+}).catch(() => {});
+</script>
+</html>
+HTML
+
+write_service() {
+  cat > "/etc/systemd/system/$1.service" <<SERVICE
+[Unit]
+Description=$1
+After=network-online.target
+[Service]
+User=$USER_NAME
+WorkingDirectory=$USER_HOME
+Environment=HOME=$USER_HOME
+Environment=PATH=$USER_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$2
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+SERVICE
+}
+write_service hermes-dashboard "$USER_HOME/.local/bin/hermes dashboard --host 127.0.0.1 --port 9120 --no-open --tui"
+write_service hermes-onboarding "$PYTHON $APP/setup.py"
+
+cat > /etc/nginx/sites-available/hermes-launchable <<NGINX
+map \$http_upgrade \$connection_upgrade {
+    default upgrade;
+    '' close;
+}
+server {
+    listen 0.0.0.0:9119 default_server;
+    server_name _;
+    absolute_redirect off;
+    port_in_redirect off;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    location = /onboard-auth {
+        internal;
+        proxy_pass http://127.0.0.1:9121;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+    }
+    location ~ ^/onboard(?:/|$|-api/|-status$|-health$) {
+        proxy_pass http://127.0.0.1:9121;
+    }
+    location @setup { return 302 /onboard; }
+    location / {
+        auth_request /onboard-auth;
+        error_page 401 = @setup;
+        proxy_pass http://127.0.0.1:9120;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_set_header Host 127.0.0.1:9120;
+        proxy_set_header Origin http://127.0.0.1:9120;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+}
+NGINX
+rm -f /etc/nginx/sites-enabled/default
+ln -sf /etc/nginx/sites-available/hermes-launchable /etc/nginx/sites-enabled/hermes-launchable
+nginx -t
+systemctl daemon-reload
+run_user /usr/local/bin/hermes-brev-quickstart --help
+if [[ ! -f "$STATE/default-model-written" || "${HERMES_FORCE_DEFAULT_MODEL:-0}" == 1 ]]; then
+  run_user /usr/local/bin/hermes-brev-quickstart \
+    --provider "${HERMES_DEFAULT_PROVIDER:-nvidia}" \
+    --model "${HERMES_DEFAULT_MODEL:-nvidia/nemotron-3-super-120b-a12b}" --no-key
+  touch "$STATE/default-model-written"
+fi
+systemctl enable hermes-dashboard hermes-onboarding nginx
+systemctl restart hermes-dashboard hermes-onboarding nginx
+
+cat > "$USER_HOME/HERMES-LAUNCHABLE.md" <<'README'
+# Hermes on Brev
+Browser: Hermes Secure Link
+Setup: hermes-brev-quickstart --help
+TUI: hermes --tui
+Messaging: hermes-brev-messaging
+Diagnostics: hermes doctor
+README
+chown "$USER_NAME:$(id -gn "$USER_NAME")" "$USER_HOME/HERMES-LAUNCHABLE.md"
+for attempt in $(seq 1 180); do
+  if curl -fsS --max-time 2 "http://127.0.0.1:9119/onboard-health" >/dev/null &&
+     curl -fsS --max-time 2 "http://127.0.0.1:9120/api/health" >/dev/null; then
+    date -Is > "$STATE/ready"
+    echo "Hermes Launchable setup complete."
+    exit 0
+  fi
+  sleep 2
+done
+systemctl --no-pager --full status hermes-dashboard hermes-onboarding nginx || true
+exit 1
